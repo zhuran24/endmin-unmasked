@@ -161,6 +161,7 @@ static PlayableBone g_bones[HEAD_MAX_BONES];
 static int g_bone_count;
 static ULONGLONG g_next_watch;
 static unsigned g_watch_reswaps;
+static unsigned g_watch_rematerials;
 static int g_logged_fallbacks;
 static int g_helpers_created;
 
@@ -1165,6 +1166,14 @@ static void Retain(uint32_t* handle, void* object) {
     *handle = NewHandle(object);
 }
 
+/* 皮肤着色器按物体空间算脸上的明暗，蒙皮渲染器的物体空间就是它的 rootBone。官方脸的 rootBone 是
+   Head_Local，它不在可玩网格的骨骼里，按名字对不上，会退到 Bip001_Head；两根骨朝向不同，头一转脸上的
+   阴影就跟着错。可玩的脸本来就挂在自己的 Head_Local 上，所以脸不换 rootBone。 */
+static int IsFacePart(int official) {
+    static const char kFace[] = "S_npc_major_endminfunmasked_face_01_";
+    return strncmp(g_official[official].name, kFace, sizeof(kFace) - 1) == 0;
+}
+
 /* 换上官方部件。existing 非空是看门狗重换：网格是游戏刚换上的可玩网格，记下它；
    其余各项若还是上次换上去的值，就保留第一次的原样备份。任一步失败都退回调用前的样子。 */
 static int ApplyOfficial(void* root, void* renderer, int official, HeadSwap* existing) {
@@ -1198,6 +1207,10 @@ static int ApplyOfficial(void* root, void* renderer, int official, HeadSwap* exi
     if (!Alive(cur_mesh) || !cur_materials || !cur_bones ||
         !Call0Ok(g_head.get_root_bone, renderer, &cur_root) || !ReadBounds(renderer, cur_bounds)) {
         return 0;
+    }
+    if (root_bone && Alive(cur_root) && IsFacePart(official)) {
+        root_bone = cur_root;
+        memcpy(bounds, cur_bounds, sizeof(bounds)); /* localBounds 是相对 rootBone 的，两项一起留着 */
     }
 
     if (!Call1(g_head.set_shared_mesh, renderer, mesh)) {
@@ -1568,6 +1581,24 @@ static void ProcessHeadQueue(LONG face) {
     }
 }
 
+/* 网格还是我们的，材质却被游戏换回了可玩模型的（1.7.2 模型加载后会这样）：面罩那一格的眼线睫毛会配上面罩的
+   材质。只在渲染器上正好是原来那组材质时换回来；溶解、受击这类特效临时挂的材质不动。 */
+static void WatchMaterials(HeadSwap* swap, void* renderer) {
+    void* materials = HandleTarget(swap->new_materials);
+    char name[HEAD_NAME];
+    if (!materials ||
+        !SameItems(Call0(g_head.get_shared_materials, renderer), HandleTarget(swap->orig_materials)) ||
+        SameItems(materials, HandleTarget(swap->orig_materials)) ||
+        !Call1(g_head.set_shared_materials, renderer, materials)) {
+        return;
+    }
+    PatchMaterialCache(HandleTarget(swap->root), renderer, materials,
+        MeshSubMeshes(HandleTarget(swap->new_mesh)));
+    if (++g_watch_rematerials <= 16 && GameObjectName(renderer, name, sizeof(name))) {
+        Log("re-applied official materials on %s", name);
+    }
+}
+
 /* 有的系统会换掉部件的网格（比如 NPC 的 LOD），换回可玩网格时按新网格名再换一次。 */
 static void WatchHeads(void) {
     ULONGLONG now = GetTickCount64();
@@ -1597,6 +1628,7 @@ static void WatchHeads(void) {
         }
         current = Call0(g_head.get_shared_mesh, renderer);
         if (current == HandleTarget(swap->new_mesh)) {
+            WatchMaterials(swap, renderer);
             ++index;
             continue;
         }
