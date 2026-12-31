@@ -8,8 +8,9 @@
  *     或有对象挂到 CutsceneRoot 下时，从顶层根把整棵树扫一遍，关掉面罩（各级 LOD 都关）；
  *   - 拦截 GameObject.SetActive：开关打开时，对这四个对象的 SetActive(true) 改成 false
  *     （游戏切 LOD 时会这样重新打开 lod0 的面罩）；
- *   - 开关变化时扫描 CharContainer / CutsceneRoot / 登录桌面角色，主动隐藏或恢复；
- *   - 另有每 5 秒的指纹检查兜底。
+ *   - 开关打开时扫描 CharContainer / CutsceneRoot / 登录桌面角色，再把整个场景里的管理员模型
+ *     找一遍，主动隐藏；关闭时恢复；
+ *   - 另有每 5 秒对前面那几个根的指纹检查兜底。
  * 实机确认过角色生成时游戏确实走 SetParent。
  * 与 EFTool 不同的一处：恢复时只把"被本模块压下去、而游戏原本要显示"的对象重新打开，
  * 不把四个部件一律设成显示（03/05 可能是同一件衣服的不同变体，由游戏决定显示哪个）。
@@ -40,7 +41,7 @@
 #else
 #define MODULE_ID "local.endmin_mask"
 #endif
-#define MODULE_VERSION "1.5.4"
+#define MODULE_VERSION "1.5.5"
 
 static const char* const kMaskNames[] = {
     "S_actor_endminf_cloth_03",
@@ -475,6 +476,46 @@ static void PathOf(void* transform, char* out, size_t size) {
     (void)transform; /* 超过 8 层的祖先不记 */
 }
 
+/* 开关打开的那一帧用：g_roots 那几个根盖不住全部模型（帝江号里的、界面里的都不在下面），
+   关着的时候生成的模型又没经过 SetParent 那一关，所以整个场景找一遍。开着的时候不用它。 */
+static void ScanAllModels(void) {
+    uint8_t include_inactive = 1;
+    void* params[2] = {g_head.smr_type, &include_inactive};
+    void* tops[16];
+    int top_count = 0;
+    int hidden = 0;
+    void* array;
+    uintptr_t length, index;
+    char name[256];
+    if (!g_mi_find_objects || !g_head.smr_type) {
+        return;
+    }
+    array = Invoke(g_mi_find_objects, NULL, params);
+    length = ArrayLength(array);
+    for (index = 0; index < length && top_count < 16; ++index) {
+        void* renderer = ArrayItems(array)[index];
+        void* top;
+        int known = 0;
+        int result;
+        if (!ObjectName(renderer, name, sizeof(name)) ||
+            (strcmp(name, "S_actor_endminf_face_01_lod0") != 0 &&
+             strcmp(name, "S_actor_endminm_face_01_lod0") != 0)) {
+            continue;
+        }
+        top = TopGameObject(Invoke(g_mi_get_game_object, renderer, NULL));
+        while (known < top_count && tops[known] != top) {
+            ++known;
+        }
+        if (!top || known < top_count) {
+            continue;
+        }
+        tops[top_count++] = top;
+        result = HideUnder(NULL, top, 1);
+        hidden += result > 0 ? result : 0;
+    }
+    Log("scan of the whole scene: %d model root(s), hid %d object(s)", top_count, hidden);
+}
+
 static void DumpScene(void) {
     uint8_t include_inactive = 1;
     void* params[2] = {g_transform_type, &include_inactive};
@@ -626,9 +667,7 @@ static void Pump(void) {
                 HideRepurposed();
             }
             ScanRoots(1);
-            if (face) {
-                SquadRequeueHeads();
-            }
+            ScanAllModels();
             ProcessHeadQueue(face);
         } else {
             /* 先把头换回原样（面罩那两格就又是面罩了），再放出被压下去的面罩。 */
@@ -651,7 +690,7 @@ static void Pump(void) {
         g_official_face_applied = face;
         if (face) {
             ScanRoots(1);
-            SquadRequeueHeads();
+            ScanAllModels();
         } else {
             DropHeadQueue();
             UnswapAllHeads();
@@ -804,10 +843,11 @@ static BE_Result Setup(const BE_HostApiV1* host) {
         return BE_Result_ContractMismatch;
     g_mi_set_active = method.method_info;
     set_active_target = method.method_pointer;
-    /* 以下两个只给排查用的 dump，解析不到不影响功能。 */
+    /* 开关打开时全场找模型用；解析不到就只扫 g_roots 那几个根。 */
     if (ResolveMethod(core, "UnityEngine", "Object", "FindObjectsOfType",
             "System.Type|System.Boolean", "UnityEngine.Object[]", 2, &method))
         g_mi_find_objects = method.method_info;
+    /* 只给排查用的 dump，解析不到不影响功能。 */
     if (ResolveMethod(core, "UnityEngine", "GameObject", "get_activeInHierarchy", NULL,
             "System.Boolean", 0, &method))
         g_mi_active_in_hierarchy = method.method_info;

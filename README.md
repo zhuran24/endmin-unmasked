@@ -13,12 +13,13 @@ An [Endfield Mod Loader](https://github.com/Dr-hydra/Endfield-Mod-Loader) (EML) 
 
 Both options are on the module's page in EML and switch live in game. Turning the head swap on also turns mask hiding on; turning mask hiding off also turns the head swap off.
 
-Tested in game on the CN client 1.6.4, built from the same source as a Better Endfield 3.5.4 module. EML's loader is derived from Better Endfield's and takes the same module packages; this module has not been run inside EML itself yet.
+1.5.5 is tested in game on the CN client 1.7.2, built from the same source as a Better Endfield 3.5.4 module. EML's loader is derived from Better Endfield's and takes the same module packages; I have not run the module inside EML myself.
 
 ## How it works
 
 - **Mask hiding** hooks the engine implementations of `Transform.SetParent` and `GameObject.SetActive`. When an Endministrator model is attached to its parent, the mask parts (`S_actor_endmin{f,m}_cloth_03/05`, every LOD) are switched off, and later `SetActive(true)` calls on them become `SetActive(false)`. Setting changes are applied on the main thread from a frame pump on `EventSystem.Update`.
-- **Head swap** loads the game's own unmasked prefab, `chr_0003_endminfunmasked_postmodel`, from the installed game. Its face and hair meshes and materials are reused unchanged and bound to the playable skeleton through helper bones (local transform = playable bindpose × story bindpose⁻¹), so expressions and blinking still come from the playable model's facial animation. The story hair shares its bones with the playable hair except for three bangs chains; those are attached to the head bone the same way and have no physics of their own.
+- **Head swap** loads the game's own unmasked prefab, `chr_0003_endminfunmasked_postmodel`, from the installed game. Its face and hair meshes and materials are reused unchanged and bound to the playable skeleton through helper bones (local transform = playable bindpose × story bindpose⁻¹), so expressions and blinking still come from the playable model's facial animation. The story hair shares its bones with the playable hair except for three bangs chains; those are attached to the head bone the same way and have no physics of their own. Every part of the story head keeps `Head_Local` as its root bone: the shaders use the root bone's orientation for the shading on the face and the highlight on the hair.
+- **Materials during effects**: the game keeps a record of each renderer's own materials and puts them back when an effect such as a teleport ends. The module writes the story materials into that record. Since 1.7.2 there are two of them (`sourceMaterials` and `sourceMaterialsWithPersistent`), and the game reads the second.
 - **Squad screen eyes**: the squad screen plays `A_actor_endminf_uiteam_idle_01..04` on her menu model, one per squad position. `uiteam_idle_02` turns `head_dn_jnt`, `head_mid_jnt` and `head_up_jnt` by about 90° and the upper-eyelid controls `eye{Lf,Rt}upeyeControl_jnt` by 178° and 23°; the other clips keep these bones at rest. For a menu model in a squad slot, the module writes these five bones back to the pose recorded when the model was spawned, every frame after `Beyond.TailGameLoop.LateUpdate`, which runs after the animator. Her expression otherwise still comes from the animation.
 - **Restoring**: switching an option or the module off puts back only what this module changed.
 - **Crash guard**: before a head swap the module writes a marker file and removes it a few seconds after the new head has been drawn. If the game crashes in that window, the next launch only hides the mask. Turning the head swap off and on again retries it. The marker is in `%LOCALAPPDATA%\zhuran24.endmin-unmasked\`.
@@ -52,6 +53,7 @@ Written with AI assistance (Claude Code and Codex). The in-game results were che
 - Hypergryph: the story head is the game's own official model from *Arknights: Endfield*. It is loaded from the installed game at runtime; no game assets are included here.
 - Dr-hydra, for Better Endfield and Endfield Mod Loader, whose module interface this is built on.
 - EFTool, whose HideEndminMask showed how to hide the mask.
+- [VMCpp](https://github.com/VMCpp), who found, diagnosed and first fixed the wrong lash materials and face shadow on 1.7.2 ([#1](https://github.com/zhuran24/endmin-unmasked/pull/1)).
 
 ---
 
@@ -69,12 +71,13 @@ Written with AI assistance (Claude Code and Codex). The in-game results were che
 
 两个开关都在 EML 的模块页面里，改了在游戏里马上生效。打开换头会一并打开隐藏面罩，关掉隐藏面罩会一并关掉换头。
 
-在国服 1.6.4 实测过，测的是同一份源码编成的 Better Endfield 3.5.4 模块。EML 的加载器就是从 Better Endfield 拆出来的，认同样的模块包；还没在 EML 里实际跑过。
+1.5.5 在国服 1.7.2 实测过，测的是同一份源码编成的 Better Endfield 3.5.4 模块。EML 的加载器就是从 Better Endfield 拆出来的，认同样的模块包；作者自己还没在 EML 里实际跑过。
 
 ## 原理
 
 - **隐藏面罩**：挂 `Transform.SetParent` 和 `GameObject.SetActive` 的引擎实现。管理员模型挂到父节点上时，把面罩部件（`S_actor_endmin{f,m}_cloth_03/05`，各级 LOD）关掉；之后对它们的 `SetActive(true)` 一律改成 `SetActive(false)`。开关变化在主线程处理，挂在 `EventSystem.Update` 的帧泵上。
-- **换头**：从装好的游戏里加载自带的无面罩预制体 `chr_0003_endminfunmasked_postmodel`，脸部和头发的网格、材质原样复用，用辅助骨（局部变换 = 可玩 bindpose × 剧情版 bindpose⁻¹）接到可玩骨架上，所以表情和眨眼仍由可玩模型的脸部动画带动。剧情版头发除了三串刘海骨都和可玩模型的头发共用骨骼；刘海骨同样挂在头骨下，没有自己的物理。
+- **换头**：从装好的游戏里加载自带的无面罩预制体 `chr_0003_endminfunmasked_postmodel`，脸部和头发的网格、材质原样复用，用辅助骨（局部变换 = 可玩 bindpose × 剧情版 bindpose⁻¹）接到可玩骨架上，所以表情和眨眼仍由可玩模型的脸部动画带动。剧情版头发除了三串刘海骨都和可玩模型的头发共用骨骼；刘海骨同样挂在头骨下，没有自己的物理。剧情版头的每个部件都以 `Head_Local` 为根骨骼：着色器按根骨骼的朝向算脸上的阴影和头发的高光。
+- **特效里的材质**：游戏给每个渲染器记着它原本的材质，传送这类特效结束时照着装回去，模块把剧情版的材质写进这份记录。1.7.2 起记录有两份（`sourceMaterials` 和 `sourceMaterialsWithPersistent`），游戏认后一份。
 - **编队界面的眼睛**：编队界面按站位给她的界面模型放 `A_actor_endminf_uiteam_idle_01..04`。`uiteam_idle_02` 把 `head_dn_jnt`、`head_mid_jnt`、`head_up_jnt` 转了约 90°，上眼皮控制骨 `eye{Lf,Rt}upeyeControl_jnt` 转了 178° 和 23°；另外几段动画里这五根都在静止位置。对站在编队里的界面模型，模块每帧在 `Beyond.TailGameLoop.LateUpdate` 之后（动画已经写完骨），把这五根写回模型刚生成时记下的姿势；其余表情照旧跟动画走。
 - **还原**：关掉开关或停用模块时，只把本模块改过的东西换回去。
 - **崩溃保险**：换头前写一个标记文件，新头画出来几秒后删掉。游戏在这几秒里崩了的话，下次启动只隐藏面罩；把换头关掉再打开就会重试。标记文件在 `%LOCALAPPDATA%\zhuran24.endmin-unmasked\`。
@@ -108,3 +111,4 @@ AGPL-3.0-only，见 [LICENSE](LICENSE)。`third_party/eml-sdk/` 里的头文件�
 - 鹰角网络（Hypergryph）：剧情版的头是游戏自带的官方模型，运行时从装好的游戏里加载，本仓库不含任何游戏资源。
 - Dr-hydra：Better Endfield 和 Endfield Mod Loader，这个模块用的就是它们的模块接口。
 - EFTool：隐藏面罩的做法最早来自它的 HideEndminMask。
+- [VMCpp](https://github.com/VMCpp)：发现、查明并最先修了 1.7.2 上睫毛材质和脸部阴影的问题（[#1](https://github.com/zhuran24/endmin-unmasked/pull/1)）。

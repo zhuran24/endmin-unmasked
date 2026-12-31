@@ -27,8 +27,14 @@
  * L 接近单位矩阵（身体骨）就直接用可玩骨。官方独有的骨（多出来的睫毛、脸颊、高光骨，刘海骨）
  * 沿官方骨架往上找到可玩骨架有的那根，辅助骨挂在那根下面。
  *
- * 换上的材质还要写进 EntityRenderHelper 的材质缓存（RendererInfo.sourceMaterials），
- * 否则角色切换、受击这类特效结束后会按缓存把可玩模型的旧材质换回来，和新网格的 UV 对不上。
+ * 官方头的每件都以 Head_Local 为 rootBone。着色器按 rootBone 的朝向算脸上的阴影和头发的高光，这根骨
+ * 和它的父节点 Bip001_Head 差 120°，不能拿头骨顶替；可玩骨架里也有它，只是没有顶点挂在上面，
+ * 从网格的骨骼里收集不到，要到头骨下面按名字找（1.5.5 起）。
+ *
+ * 换上的材质还要写进 EntityRenderHelper 的材质缓存，否则传送、角色切换、受击这类特效一加一撤，
+ * 就会按缓存把可玩模型的旧材质换回来，和新网格的 UV 对不上。缓存有两份：RendererInfo.sourceMaterials，
+ * 和游戏 1.7.2 新加的 sourceMaterialsWithPersistent（前者加上常驻的附加材质，没有附加时两个字段
+ * 指向同一个数组）；1.7.2 换回材质、生成特效材质都只认后一份。
  * 只改本机的显示：不碰 PlayerInfoSystem 的面罩开关，也不发任何消息。
  */
 
@@ -66,6 +72,7 @@ static const HeadPart kHeadParts[] = {
 typedef void (*WbarrierFn)(void* object, void** target, void* value);
 typedef void* (*ObjectGetClassFn)(void* object);
 typedef const char* (*ClassGetNameFn)(void* klass);
+typedef void* (*ArrayNewFn)(void* element_class, uintptr_t length);
 
 static struct {
     const void* get_shared_mesh;
@@ -101,6 +108,10 @@ static struct {
     int32_t off_info_renderer;  /* RendererInfo.m_renderer */
     int32_t off_info_materials; /* RendererInfo.sourceMaterials */
     int32_t off_info_submeshes; /* RendererInfo.subMeshCount */
+    int32_t off_info_persistent; /* RendererInfo.sourceMaterialsWithPersistent；1.7.2 以前没有，0 */
+    int32_t off_info_replacing; /* RendererInfo.materialReplacing；解析不到为 0 */
+    const void* refind_renderers; /* EntityRenderHelper.ReFindRenderersInChildren */
+    ArrayNewFn array_new;
     WbarrierFn wbarrier;
     ObjectGetClassFn object_get_class;
     ClassGetNameFn class_get_name;
@@ -524,6 +535,19 @@ static void ResolveHeadContract(HMODULE game_assembly) {
             &g_head.off_info_submeshes)) {
         g_head.off_controller = 0;
         Log("material cache fields unresolved; effects may restore the original face materials");
+    } else {
+        if (!ResolveOffset("Rendering.Beyond.dll", "Beyond.Rendering",
+                "EntityRenderHelperMaterialController.RendererInfo", "sourceMaterialsWithPersistent",
+                &g_head.off_info_persistent)) {
+            g_head.off_info_persistent = 0;
+        }
+        if (!ResolveOffset("Rendering.Beyond.dll", "Beyond.Rendering",
+                "EntityRenderHelperMaterialController.RendererInfo", "materialReplacing",
+                &g_head.off_info_replacing) ||
+            !ResolveOptional("Gameplay.Beyond.dll", "Beyond.Gameplay.View", "EntityRenderHelper",
+                "ReFindRenderersInChildren", NULL, "System.Void", 0, &g_head.refind_renderers)) {
+            g_head.off_info_replacing = 0;
+        }
     }
 
     g_head.wbarrier = game_assembly
@@ -534,6 +558,9 @@ static void ResolveHeadContract(HMODULE game_assembly) {
         : NULL;
     g_head.class_get_name = game_assembly
         ? (ClassGetNameFn)(void*)GetProcAddress(game_assembly, "il2cpp_class_get_name")
+        : NULL;
+    g_head.array_new = game_assembly
+        ? (ArrayNewFn)(void*)GetProcAddress(game_assembly, "il2cpp_array_new")
         : NULL;
     if (!g_head.wbarrier || !g_head.object_get_class || !g_head.class_get_name) {
         Log("il2cpp write barrier / class exports missing");
@@ -669,6 +696,8 @@ static int EnsureOfficial(void) {
     if (g_official_state != 1) {
         FreeHandle(&g_official_prefab);
         FreeHandle(&g_official_loader);
+    } else {
+        g_official_attempts = 0; /* 只限连着失败的次数；资源被卸掉再加载不算 */
     }
     GuardEnd();
     Log("official prefab: %d renderer(s) in %.1f ms", g_official_count, Milliseconds(&start));
@@ -1019,6 +1048,31 @@ static void* HelperFor(PlayableBone* bone, const char* official_name, const floa
     return helper;
 }
 
+/* 可玩骨架里和官方 rootBone 同名的那根。官方头用的是 Head_Local：可玩骨架也有，但不在网格的骨骼里，
+   要到它的父骨下面找。不能退到父骨：两根朝向不同，阴影和高光会跟着错。 */
+static void* MapRootBone(void* official_root) {
+    char name[64];
+    void* managed_name;
+    void* found;
+    PlayableBone* bone;
+    if (!official_root || !ObjectName(official_root, name, sizeof(name))) {
+        return NULL;
+    }
+    bone = FindBone(name);
+    if (bone) {
+        return bone->transform;
+    }
+    bone = MapOfficialBone(Invoke(g_mi_get_parent, official_root, NULL));
+    managed_name = bone ? g_host->string_new(g_host->context, name) : NULL;
+    found = managed_name
+        ? Invoke(g_head.transform_find, bone->transform, (void*[]){managed_name}) : NULL;
+    if (!Alive(found)) {
+        Log("root bone %s not found under %s", name, bone ? bone->name : "?");
+        return bone ? bone->transform : NULL;
+    }
+    return found;
+}
+
 /* 官方网格原样复用；给它的每个骨槽配上可玩骨架里的骨（或辅助骨），返回网格和换上用的骨骼数组。 */
 static int PrepareOfficial(int official, void** mesh_out, void** bones_out, void** root_out) {
     OfficialRenderer* entry = &g_official[official];
@@ -1026,9 +1080,7 @@ static int PrepareOfficial(int official, void** mesh_out, void** bones_out, void
     void* bones;
     void* mesh;
     void* bindposes;
-    void* root;
     uintptr_t count, index;
-    PlayableBone* mapped_root;
 
     if (!g_head.ready || !Alive(source)) {
         return 0;
@@ -1059,11 +1111,9 @@ static int PrepareOfficial(int official, void** mesh_out, void** bones_out, void
         }
         ArraySet(bones, index, target);
     }
-    root = Call0(g_head.get_root_bone, source);
-    mapped_root = root ? MapOfficialBone(root) : NULL;
     *mesh_out = mesh;
     *bones_out = bones;
-    *root_out = mapped_root ? mapped_root->transform : NULL;
+    *root_out = MapRootBone(Call0(g_head.get_root_bone, source));
     return 1;
 }
 
@@ -1106,11 +1156,42 @@ static int FindRendererInfos(void* root, void* renderer, void** out, int max) {
     return found;
 }
 
+/* sourceMaterialsWithPersistent 该写成什么：没有常驻附加材质时和 sourceMaterials 是同一个数组
+   （游戏拿两个字段是否同一个引用判断有没有附加）；有的话换掉前面的基础材质，附加的接在后面。 */
+static void* PersistentMaterials(void* info, void* materials) {
+    void* source = *(void**)((char*)info + g_head.off_info_materials);
+    void* persistent = *(void**)((char*)info + g_head.off_info_persistent);
+    uintptr_t base = ArrayLength(source);
+    uintptr_t total = ArrayLength(persistent);
+    uintptr_t count = ArrayLength(materials);
+    uintptr_t index;
+    void* first = count ? ArrayItems(materials)[0] : NULL;
+    void* result;
+    if (persistent == source || total <= base || !first || !g_head.array_new) {
+        return materials;
+    }
+    result = g_head.array_new(g_head.object_get_class(first), count + total - base);
+    if (!result) {
+        return materials;
+    }
+    for (index = 0; index < count; ++index) {
+        ArraySet(result, index, ArrayItems(materials)[index]);
+    }
+    for (index = base; index < total; ++index) {
+        ArraySet(result, count + index - base, ArrayItems(persistent)[index]);
+    }
+    return result;
+}
+
 static void PatchMaterialCache(void* root, void* renderer, void* materials, int sub_meshes) {
     void* infos[8];
     int count = FindRendererInfos(root, renderer, infos, 8);
     int index;
     for (index = 0; index < count; ++index) {
+        if (g_head.off_info_persistent) {
+            FieldSet(infos[index], g_head.off_info_persistent,
+                PersistentMaterials(infos[index], materials));
+        }
         FieldSet(infos[index], g_head.off_info_materials, materials);
         if (sub_meshes > 0) {
             *(int32_t*)((char*)infos[index] + g_head.off_info_submeshes) = sub_meshes;
@@ -1123,6 +1204,34 @@ static void* CachedMaterials(void* root, void* renderer) {
     void* info;
     return FindRendererInfos(root, renderer, &info, 1) ?
         *(void**)((char*)info + g_head.off_info_materials) : NULL;
+}
+
+/* 特效改过这一件的材质参数时，渲染器上挂的是游戏按当时的材质复制出来的一份（名字带 _VFXInstance），
+   光改缓存换不掉它。 */
+static int IsReplacing(void* root, void* renderer) {
+    void* info;
+    return g_head.off_info_replacing && FindRendererInfos(root, renderer, &info, 1) &&
+        *((uint8_t*)info + g_head.off_info_replacing);
+}
+
+/* 让游戏把这个模型的渲染器重新收集一遍：丢掉复制出来的材质，按缓存装回，正在放的特效由它自己接着放。
+   只在开关换头、又碰上 IsReplacing 时用；模型刚生成时还没有特效，用不着。 */
+static void RefreshRenderers(void* root) {
+    void* transform = Alive(root) ? Invoke(g_mi_get_transform, root, NULL) : NULL;
+    int depth = 0;
+    while (transform && depth++ < 6) {
+        void* game_object = Invoke(g_mi_get_game_object, transform, NULL);
+        void* helper = game_object ? Invoke(g_head.get_component, game_object,
+                                         (void*[]){g_head.render_helper_type})
+                                   : NULL;
+        if (Alive(helper)) {
+            void* unused;
+            if (!Call0Ok(g_head.refind_renderers, helper, &unused)) {
+                Log("ReFindRenderersInChildren failed");
+            }
+        }
+        transform = Invoke(g_mi_get_parent, transform, NULL);
+    }
 }
 
 static int MeshSubMeshes(void* mesh) {
@@ -1166,14 +1275,6 @@ static void Retain(uint32_t* handle, void* object) {
     *handle = NewHandle(object);
 }
 
-/* 皮肤着色器按物体空间算脸上的明暗，蒙皮渲染器的物体空间就是它的 rootBone。官方脸的 rootBone 是
-   Head_Local，它不在可玩网格的骨骼里，按名字对不上，会退到 Bip001_Head；两根骨朝向不同，头一转脸上的
-   阴影就跟着错。可玩的脸本来就挂在自己的 Head_Local 上，所以脸不换 rootBone。 */
-static int IsFacePart(int official) {
-    static const char kFace[] = "S_npc_major_endminfunmasked_face_01_";
-    return strncmp(g_official[official].name, kFace, sizeof(kFace) - 1) == 0;
-}
-
 /* 换上官方部件。existing 非空是看门狗重换：网格是游戏刚换上的可玩网格，记下它；
    其余各项若还是上次换上去的值，就保留第一次的原样备份。任一步失败都退回调用前的样子。 */
 static int ApplyOfficial(void* root, void* renderer, int official, HeadSwap* existing) {
@@ -1207,10 +1308,6 @@ static int ApplyOfficial(void* root, void* renderer, int official, HeadSwap* exi
     if (!Alive(cur_mesh) || !cur_materials || !cur_bones ||
         !Call0Ok(g_head.get_root_bone, renderer, &cur_root) || !ReadBounds(renderer, cur_bounds)) {
         return 0;
-    }
-    if (root_bone && Alive(cur_root) && IsFacePart(official)) {
-        root_bone = cur_root;
-        memcpy(bounds, cur_bounds, sizeof(bounds)); /* localBounds 是相对 rootBone 的，两项一起留着 */
     }
 
     if (!Call1(g_head.set_shared_mesh, renderer, mesh)) {
@@ -1383,6 +1480,7 @@ static int SwapHead(void* root) {
     uintptr_t count, index;
     int swapped = 0;
     int pending = 0;
+    int replacing = 0;
     char name[HEAD_NAME];
     char root_name[HEAD_NAME];
     LARGE_INTEGER start;
@@ -1429,6 +1527,7 @@ static int SwapHead(void* root) {
             continue;
         }
         ++swapped;
+        replacing |= IsReplacing(root, renderer);
         if (kHeadParts[part].repurposed) {
             AddRepurposed(game_object);
             /* 本模块先前替游戏压下去的，现在放出来。 */
@@ -1437,6 +1536,9 @@ static int SwapHead(void* root) {
                 SetActive(game_object, 1);
             }
         }
+    }
+    if (g_head.ready && replacing) {
+        RefreshRenderers(root);
     }
     GuardEnd();
     if (!g_head.ready) { /* 辅助骨出错，这一局停用：已经换上的都换回去，面罩那两格重新藏起来 */
@@ -1460,10 +1562,23 @@ static int SwapHead(void* root) {
 static void UnswapAllHeads(void) {
     int restored = 0;
     int failed = 0;
+    void* refresh[HEAD_MAX_ROOTS]; /* 还原完要重新收集渲染器的模型 */
+    int refresh_count = 0;
     while (g_swap_count > 0) {
         HeadSwap* swap = &g_swaps[--g_swap_count];
-        if (Alive(HandleTarget(swap->renderer))) {
+        void* renderer = HandleTarget(swap->renderer);
+        void* root = HandleTarget(swap->root);
+        if (Alive(renderer)) {
             ++restored;
+            if (IsReplacing(root, renderer)) {
+                int index = 0;
+                while (index < refresh_count && refresh[index] != root) {
+                    ++index;
+                }
+                if (index == refresh_count && refresh_count < HEAD_MAX_ROOTS) {
+                    refresh[refresh_count++] = root;
+                }
+            }
         }
         if (!RestoreSwap(swap)) {
             ++failed;
@@ -1472,6 +1587,9 @@ static void UnswapAllHeads(void) {
     }
     while (g_head_root_count > 0) {
         FreeHandle(&g_head_roots[--g_head_root_count]);
+    }
+    while (refresh_count > 0) {
+        RefreshRenderers(refresh[--refresh_count]);
     }
     if (restored) {
         Log("official face removed from %d part(s), %d incomplete", restored, failed);
@@ -1582,7 +1700,8 @@ static void ProcessHeadQueue(LONG face) {
 }
 
 /* 网格还是我们的，材质却被游戏换回了可玩模型的（1.7.2 模型加载后会这样）：面罩那一格的眼线睫毛会配上面罩的
-   材质。只在渲染器上正好是原来那组材质时换回来；溶解、受击这类特效临时挂的材质不动。 */
+   材质。只在渲染器上正好是原来那组材质时换回来；溶解、受击这类特效临时挂的材质不动。
+   1.5.5 起两份材质缓存都会写，1.7.2 上走不到这里；留着防以后的更新又多出一处记录。 */
 static void WatchMaterials(HeadSwap* swap, void* renderer) {
     void* materials = HandleTarget(swap->new_materials);
     char name[HEAD_NAME];

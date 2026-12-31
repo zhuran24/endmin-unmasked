@@ -244,17 +244,6 @@ static void DetourTailLateUpdate(void* self, const void* method) {
     g_in_pump = 0;
 }
 
-/* 换头开关关了又开：定时扫描只管大世界和剧情，界面模型在这里重新排队。 */
-static void SquadRequeueHeads(void) {
-    int index;
-    for (index = 0; index < g_squad_count; ++index) {
-        void* root = HandleTarget(g_squad[index].root);
-        if (Alive(root)) {
-            QueueHeadRoot(root);
-        }
-    }
-}
-
 /* facedump=<数字>：帧泵里调。 */
 static void SquadDump(void) {
     Log("facedump: %d tracked UI model(s), squad_eyes=%ld", g_squad_count, (long)g_squad_eyes);
